@@ -1,0 +1,409 @@
+package com.toppedarrow.potionmixer;
+
+import java.util.*;
+import net.minecraft.world.item.component.TooltipDisplay;
+import net.minecraft.server.network.Filterable;
+import net.minecraft.world.item.component.WrittenBookContent;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.component.CustomData;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.GlobalPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.effect.MobEffect;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemUtils;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.alchemy.PotionContents;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LayeredCauldronBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+
+public class PotionMixer implements ModInitializer {
+    public static final String MOD_ID = "potion-mixer";
+    private static final int MAX_POTIONS = 3; // nausea is free
+
+    private static class Mix {
+        int potions;
+        boolean glow; // glowstone added
+        boolean hidden; // ink sac added by an Alchemist
+        int flesh; // each adds 10s to the crash, max 4
+        final Map<Holder<MobEffect>, MobEffectInstance> effects = new LinkedHashMap<>();
+    }
+
+    // Forgotten when the game or server restarts
+    private final Map<GlobalPos, Mix> mixes = new HashMap<>();
+
+    // A crash a player still owes. Saved with the player, cleared by death.
+    public record Crash(List<Holder<MobEffect>> boosted, int delay, int left) {
+        static final Codec<Crash> CODEC = RecordCodecBuilder.create(i -> i.group(
+                BuiltInRegistries.MOB_EFFECT.holderByNameCodec().listOf()
+                        .fieldOf("boosted").forGetter(Crash::boosted),
+                Codec.INT.fieldOf("delay").forGetter(Crash::delay),
+                Codec.INT.fieldOf("left").forGetter(Crash::left)
+        ).apply(i, Crash::new));
+    }
+
+    private static final AttachmentType<Crash> CRASH = AttachmentRegistry.createPersistent(
+            ResourceLocation.fromNamespaceAndPath(MOD_ID, "crash"), Crash.CODEC);
+
+    private static final AttachmentType<Boolean> ALCHEMIST =
+            AttachmentRegistry.<Boolean>builder()
+                    .persistent(Codec.BOOL)
+                    .copyOnDeath()
+                    .buildAndRegister(ResourceLocation.fromNamespaceAndPath(MOD_ID, "alchemist"));
+
+    // Nausea II drinks in a row, per player
+    private static final Map<UUID, Integer> ritual = new HashMap<>();
+
+    public static boolean isAlchemist(Player player) {
+        return Boolean.TRUE.equals(player.getAttached(ALCHEMIST));
+    }
+
+    private static boolean hasStrongNausea(Player player) {
+        MobEffectInstance now = player.getEffect(MobEffects.NAUSEA);
+        return now != null && now.getAmplifier() >= 1;
+    }
+
+    // Runs before the drink or food takes effect
+    private static void checkRitual(ServerPlayer player, ItemStack stack) {
+        UUID id = player.getUUID();
+        PotionContents contents = stack.get(DataComponents.POTION_CONTENTS);
+        if (stack.is(Items.POTION) && contents != null) {
+            for (MobEffectInstance e : contents.getAllEffects()) {
+                if (e.getEffect().equals(MobEffects.NAUSEA) && e.getAmplifier() >= 1) {
+                    // No nausea left from the last drink means start over
+                    int before = hasStrongNausea(player) ? ritual.getOrDefault(id, 0) : 0;
+                    ritual.put(id, before + 1);
+                }
+            }
+        }
+        if (!stack.is(Items.ROTTEN_FLESH)) return;
+
+        if (isAlchemist(player)) {
+            // Sneak-eat to replace a lost book
+            if (player.isShiftKeyDown()) giveBook(player);
+        } else if (hasStrongNausea(player) && ritual.getOrDefault(id, 0) >= 3) {
+            ritual.remove(id);
+            player.setAttached(ALCHEMIST, true);
+            giveBook(player);
+            player.level().playSound(null, player.blockPosition(),
+                    SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1, 0.6f);
+            player.displayClientMessage(
+                    Component.literal("You are now an Alchemist"), false);
+        }
+    }
+
+    private static void giveBook(ServerPlayer player) {
+        List<Filterable<Component>> pages = new ArrayList<>();
+        for (String text : new String[] {
+                "BREWING\n\nAwkward Potion + Poisonous Potato = Nausea\n\n"
+                        + "Potato + Spider Eye = Poisonous Potato",
+                "CAULDRON\n\nPour up to 3 potions into an empty cauldron. "
+                        + "Nausea is free.\n\nUse a glass bottle to collect.",
+                "EXTRAS\n\nGlowstone dust: level I becomes II.\n\n"
+                        + "Nausea + good effects: boost, then a crash.\n\n"
+                        + "Rotten flesh: +10s crash, max 60s.",
+                "SECRETS\n\nSneak and tap a cauldron with an empty hand to read it.\n\n"
+                        + "Hold a potion in your other hand and tap an empty one.\n\n"
+                        + "Ink sac: hide a potion." }) {
+            pages.add(Filterable.passThrough(Component.literal(text)));
+        }
+        ItemStack book = new ItemStack(Items.WRITTEN_BOOK);
+        book.set(DataComponents.WRITTEN_BOOK_CONTENT, new WrittenBookContent(
+                Filterable.passThrough("Alchemist's Notes"), "Unknown", 0, pages, true));
+        if (!player.addItem(book)) player.drop(book, false);
+    }
+
+    private static void tell(Player player, Component text) {
+        player.displayClientMessage(text, false);
+    }
+
+    private static void inspect(Player player, Iterable<MobEffectInstance> effects) {
+        for (MobEffectInstance e : effects) {
+            tell(player, Component.translatable(e.getEffect().value().getDescriptionId())
+                    .append(" level " + (e.getAmplifier() + 1)
+                            + ", " + e.getDuration() / 20 + "s"));
+        }
+    }
+
+    public static int crashSeconds(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        return data == null ? 0 : data.copyTag().getIntOr("pm_crash", 0);
+    }
+
+    // Called when a player finishes drinking a boosted potion
+    public static void onDrink(ServerPlayer player, ItemStack stack) {
+        checkRitual(player, stack);
+        int seconds = crashSeconds(stack);
+        PotionContents contents = stack.get(DataComponents.POTION_CONTENTS);
+        if (seconds <= 0 || contents == null) return;
+        Set<Holder<MobEffect>> boosted = new LinkedHashSet<>();
+        int delay = 0;
+        for (MobEffectInstance e : contents.getAllEffects()) {
+            if (!e.getEffect().value().isBeneficial()) continue;
+            boosted.add(e.getEffect());
+            delay = Math.max(delay, e.getDuration());
+        }
+        int left = seconds * 20;
+        Crash old = player.getAttached(CRASH);
+        if (old != null) {
+            boosted.addAll(old.boosted());
+            delay = Math.max(delay, old.delay());
+            left = Math.max(left, old.left());
+        }
+        player.setAttached(CRASH, new Crash(List.copyOf(boosted), delay, left));
+    }
+
+    private void tick(ServerPlayer player) {
+        Crash c = player.getAttached(CRASH);
+        if (c == null || !player.isAlive()) return;
+        if (c.delay() > 0) {
+            // Good effects gone early (milk) means the crash starts now
+            boolean active = c.boosted().stream().anyMatch(player::hasEffect);
+            player.setAttached(CRASH,
+                    new Crash(c.boosted(), active ? c.delay() - 1 : 0, c.left()));
+            return;
+        }
+        MobEffectInstance now = player.getEffect(MobEffects.NAUSEA);
+        if (now == null || now.getDuration() < c.left() - 5) {
+            player.addEffect(new MobEffectInstance(MobEffects.NAUSEA, c.left(), 0));
+        }
+        if (c.left() <= 1) player.removeAttached(CRASH);
+        else player.setAttached(CRASH, new Crash(c.boosted(), 0, c.left() - 1));
+    }
+
+    private static boolean isBoosted(Mix mix) {
+        return mix.effects.containsKey(MobEffects.NAUSEA) && mix.effects.values().stream()
+                .anyMatch(e -> e.getEffect().value().isBeneficial());
+    }
+
+    // e.g. "Boosted Potion of Speed II + Strength"
+    private static Component describe(String start, List<MobEffectInstance> effects) {
+        MutableComponent name = Component.literal(start + " of ");
+        for (int i = 0; i < effects.size(); i++) {
+            MobEffectInstance e = effects.get(i);
+            if (i > 0) name.append(" + ");
+            Component effect = Component.translatable(
+                    e.getEffect().value().getDescriptionId());
+            if (e.getAmplifier() > 0) {
+                effect = Component.translatable("potion.withAmplifier", effect,
+                        Component.translatable("potion.potency." + e.getAmplifier()));
+            }
+            name.append(effect);
+        }
+        return name.withStyle(style -> style.withItalic(false));
+    }
+
+    private static ItemStack bottle(Mix mix) {
+        boolean boosted = isBoosted(mix);
+        List<MobEffectInstance> out = new ArrayList<>();
+        for (MobEffectInstance e : mix.effects.values()) {
+            // In a boosted potion the nausea is saved for the crash
+            if (boosted && e.getEffect().equals(MobEffects.NAUSEA)) continue;
+            int level = e.getAmplifier();
+            if (mix.glow && level == 0) level = 1; // glowstone: up to II
+            if (boosted && e.getEffect().value().isBeneficial()) level++;
+            out.add(new MobEffectInstance(e.getEffect(), e.getDuration(), level));
+        }
+        String start = boosted ? "Boosted Potion" : "Potion";
+        ItemStack stack = makePotion(start, out);
+        stack.set(DataComponents.CUSTOM_NAME, describe(start, out));
+        CompoundTag tag = new CompoundTag();
+        if (boosted) tag.putInt("pm_crash", 20 + 10 * mix.flesh);
+        if (mix.glow) tag.putBoolean("pm_glow", true);
+        if (mix.hidden) {
+            tag.putBoolean("pm_hidden", true);
+            stack.set(DataComponents.CUSTOM_NAME, Component.literal("Mysterious Potion")
+                    .withStyle(style -> style.withItalic(false)));
+            // Grey liquid, so the colour gives nothing away
+            stack.set(DataComponents.POTION_CONTENTS, new PotionContents(
+                    Optional.empty(), Optional.of(0x555555), out, Optional.empty()));
+            stack.set(DataComponents.TOOLTIP_DISPLAY, TooltipDisplay.DEFAULT
+                    .withHidden(DataComponents.POTION_CONTENTS, true));
+        }
+        if (!tag.isEmpty()) stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        return stack;
+    }
+
+    private static boolean isHidden(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        return data != null && data.copyTag().getBooleanOr("pm_hidden", false);
+    }
+
+    private static boolean isStrengthened(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        return data != null && data.copyTag().getBooleanOr("pm_glow", false);
+    }
+
+    @Override
+    public void onInitialize() {
+        ServerTickEvents.END_SERVER_TICK.register(server ->
+                server.getPlayerList().getPlayers().forEach(this::tick));
+        UseBlockCallback.EVENT.register(this::useBlock);
+    }
+
+    public static ItemStack makePotion(String name, List<MobEffectInstance> effects) {
+        ItemStack stack = new ItemStack(Items.POTION);
+        stack.set(DataComponents.POTION_CONTENTS, new PotionContents(
+                Optional.empty(), Optional.empty(), effects, Optional.empty()));
+        stack.set(DataComponents.CUSTOM_NAME,
+                Component.literal(name).withStyle(s -> s.withItalic(false)));
+        return stack;
+    }
+
+    private InteractionResult useBlock(Player player, Level world,
+            InteractionHand hand, BlockHitResult hit) {
+        if (world.isClientSide || player.isSpectator()) return InteractionResult.PASS;
+
+        BlockPos pos = hit.getBlockPos();
+        BlockState state = world.getBlockState(pos);
+        GlobalPos key = GlobalPos.of(world.dimension(), pos.immutable());
+        boolean empty = state.is(Blocks.CAULDRON);
+
+        // Cauldron was emptied or broken: forget the old mix
+        if (!state.is(Blocks.WATER_CAULDRON)) mixes.remove(key);
+        if (!empty && !state.is(Blocks.WATER_CAULDRON)) return InteractionResult.PASS;
+
+        Mix mix = mixes.get(key);
+        ItemStack held = player.getItemInHand(hand);
+
+        // Alchemists can read a cauldron, or the potion in their other hand
+        if (hand == InteractionHand.MAIN_HAND && held.isEmpty()
+                && player.isShiftKeyDown() && isAlchemist(player)) {
+            if (mix != null) {
+                tell(player, Component.literal("Potions: " + mix.potions + "/3"));
+                inspect(player, mix.effects.values());
+                if (mix.glow) tell(player, Component.literal("Glowstone added"));
+                if (isBoosted(mix)) tell(player, Component.literal(
+                        "Crash: " + (20 + 10 * mix.flesh) + "s"));
+                return InteractionResult.SUCCESS_SERVER;
+            }
+            ItemStack other = player.getOffhandItem();
+            PotionContents inside = other.get(DataComponents.POTION_CONTENTS);
+            if (empty && inside != null) {
+                inspect(player, inside.getAllEffects());
+                if (crashSeconds(other) > 0) tell(player, Component.literal(
+                        "Crash: " + crashSeconds(other) + "s"));
+                return InteractionResult.SUCCESS_SERVER;
+            }
+        }
+
+        if (held.is(Items.GLASS_BOTTLE) && mix != null) {
+            ItemStack result = bottle(mix);
+            player.setItemInHand(hand, ItemUtils.createFilledResult(held, player, result));
+            mixes.remove(key);
+            world.setBlockAndUpdate(pos, Blocks.CAULDRON.defaultBlockState());
+            world.playSound(null, pos, SoundEvents.BOTTLE_FILL, SoundSource.BLOCKS, 1, 1);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+
+        // Stop buckets from scooping up a mix as plain water
+        if (held.is(Items.BUCKET) && mix != null) return InteractionResult.FAIL;
+
+        if (held.is(Items.ROTTEN_FLESH) && mix != null && isBoosted(mix)) {
+            if (mix.flesh >= 4) {
+                player.displayClientMessage(
+                        Component.literal("It can't get any worse"), true);
+                return InteractionResult.FAIL;
+            }
+            mix.flesh++;
+            // Alchemists have a 50% chance to keep the ingredient
+            if (!isAlchemist(player) || world.getRandom().nextBoolean()) {
+                held.consume(1, player);
+            }
+            world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 0.5f);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+
+        if (held.is(Items.GLOWSTONE_DUST) && mix != null) {
+            if (mix.glow) {
+                player.displayClientMessage(
+                        Component.literal("Already strengthened"), true);
+                return InteractionResult.FAIL;
+            }
+            mix.glow = true;
+            // Alchemists have a 50% chance to keep the ingredient
+            if (!isAlchemist(player) || world.getRandom().nextBoolean()) {
+                held.consume(1, player);
+            }
+            world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 1.5f);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+
+        if (held.is(Items.INK_SAC) && mix != null && isAlchemist(player)) {
+            if (mix.hidden) return InteractionResult.FAIL;
+            mix.hidden = true;
+            held.consume(1, player);
+            world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 0.8f);
+            player.displayClientMessage(
+                    Component.literal("The mixture turns murky"), true);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+
+        if (!held.is(Items.POTION)) return InteractionResult.PASS;
+        // Don't pour into a cauldron that holds ordinary water
+        if (!empty && mix == null) return InteractionResult.PASS;
+
+        PotionContents contents = held.get(DataComponents.POTION_CONTENTS);
+        if (contents == null) return InteractionResult.PASS;
+        // Re-mixing would stack strength and wipe the crash
+        if (crashSeconds(held) > 0 || isStrengthened(held)
+                || isHidden(held)) return InteractionResult.FAIL;
+        List<MobEffectInstance> added = new ArrayList<>();
+        contents.getAllEffects().forEach(added::add);
+        if (added.isEmpty()) return InteractionResult.PASS; // water, awkward, etc.
+
+        if (mix == null) mix = new Mix();
+        boolean onlyNausea = added.stream()
+                .allMatch(e -> e.getEffect().equals(MobEffects.NAUSEA));
+        boolean changes = false;
+        for (MobEffectInstance e : added) {
+            MobEffectInstance old = mix.effects.get(e.getEffect());
+            if (old == null || e.getAmplifier() > old.getAmplifier()
+                    || e.getDuration() > old.getDuration()) changes = true;
+        }
+        if (!changes || (!onlyNausea && mix.potions >= MAX_POTIONS)) {
+            player.displayClientMessage(Component.literal(
+                    changes ? "The cauldron is full" : "That adds nothing"), true);
+            return InteractionResult.FAIL;
+        }
+
+        for (MobEffectInstance e : added) {
+            mix.effects.merge(e.getEffect(), e, (a, b) -> new MobEffectInstance(
+                    a.getEffect(),
+                    Math.max(a.getDuration(), b.getDuration()),
+                    Math.max(a.getAmplifier(), b.getAmplifier())));
+        }
+        if (!onlyNausea) mix.potions++;
+        mixes.put(key, mix);
+
+        world.setBlockAndUpdate(pos, Blocks.WATER_CAULDRON.defaultBlockState()
+                .setValue(LayeredCauldronBlock.LEVEL, Math.max(1, mix.potions)));
+        world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 1);
+        player.setItemInHand(hand, ItemUtils.createFilledResult(
+                held, player, new ItemStack(Items.GLASS_BOTTLE)));
+        return InteractionResult.SUCCESS_SERVER;
+    }
+}
