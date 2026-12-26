@@ -1,6 +1,11 @@
 package com.toppedarrow.potionmixer;
 
 import java.util.*;
+import net.minecraft.core.particles.DustParticleOptions;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.component.TooltipDisplay;
 import net.minecraft.server.network.Filterable;
 import net.minecraft.world.item.component.WrittenBookContent;
@@ -114,6 +119,11 @@ public class PotionMixer implements ModInitializer {
             giveBook(player);
             player.level().playSound(null, player.blockPosition(),
                     SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1, 0.6f);
+            ServerLevel level = (ServerLevel) player.level();
+            level.sendParticles(ParticleTypes.ENCHANT, player.getX(),
+                    player.getY() + 1.5, player.getZ(), 80, 0.6, 0.8, 0.6, 0.5);
+            level.sendParticles(ParticleTypes.WITCH, player.getX(),
+                    player.getY() + 1, player.getZ(), 40, 0.4, 0.8, 0.4, 0.1);
             player.displayClientMessage(
                     Component.literal("You are now an Alchemist"), false);
         }
@@ -295,6 +305,9 @@ public class PotionMixer implements ModInitializer {
         }
         if (boosted) tag.putInt("pm_crash", 20 + 10 * mix.flesh);
         if (mix.glow) tag.putBoolean("pm_glow", true);
+        if (boosted && !mix.hidden) {
+            stack.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+        }
         if (mix.hidden) {
             tag.putBoolean("pm_hidden", true);
             stack.set(DataComponents.CUSTOM_NAME, Component.literal("Mysterious Potion")
@@ -345,8 +358,54 @@ public class PotionMixer implements ModInitializer {
         return data != null && data.copyTag().getBooleanOr("pm_glow", false);
     }
 
+    // The mix colour is the average of its effect colours
+    private static int colour(Mix mix) {
+        if (mix.hidden) return 0x555555;
+        if (mix.apples > 0) return 0xFFD700;
+        if (mix.eye || mix.honey) return 0xFFFFFF;
+        int r = 0, g = 0, b = 0, n = 0;
+        for (Holder<MobEffect> effect : mix.effects.keySet()) {
+            int c = effect.value().getColor();
+            r += c >> 16 & 255;
+            g += c >> 8 & 255;
+            b += c & 255;
+            n++;
+        }
+        return n == 0 ? 0x3F76E4 : (r / n) << 16 | (g / n) << 8 | b / n;
+    }
+
+    private static void puff(ServerLevel level, BlockPos pos,
+            ParticleOptions particle, int count) {
+        level.sendParticles(particle, pos.getX() + 0.5, pos.getY() + 1.05,
+                pos.getZ() + 0.5, count, 0.2, 0.1, 0.2, 0.01);
+    }
+
+    private int ticks;
+
+    private void cauldronParticles(MinecraftServer server) {
+        if (++ticks % 8 != 0) return;
+        mixes.entrySet().removeIf(entry -> {
+            ServerLevel level = server.getLevel(entry.getKey().dimension());
+            BlockPos pos = entry.getKey().pos();
+            if (level == null) return true;
+            if (!level.isLoaded(pos)) return false;
+            // Broken or emptied: forget the mix
+            if (!level.getBlockState(pos).is(Blocks.WATER_CAULDRON)) return true;
+
+            Mix mix = entry.getValue();
+            puff(level, pos, new DustParticleOptions(colour(mix), 1.0f), 3);
+            if (mix.glow) puff(level, pos, ParticleTypes.WAX_ON, 2);
+            if (mix.flesh > 0) puff(level, pos, ParticleTypes.BUBBLE_POP, mix.flesh * 2);
+            if (!mix.hidden && mix.effects.containsKey(MobEffects.NAUSEA)) {
+                puff(level, pos, ParticleTypes.SNEEZE, 1);
+            }
+            return false;
+        });
+    }
+
     @Override
     public void onInitialize() {
+        ServerTickEvents.END_SERVER_TICK.register(this::cauldronParticles);
         ServerTickEvents.END_SERVER_TICK.register(server ->
                 server.getPlayerList().getPlayers().forEach(this::tick));
         UseBlockCallback.EVENT.register(this::useBlock);
