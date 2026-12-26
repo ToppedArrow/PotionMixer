@@ -18,6 +18,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.InteractionHand;
@@ -42,6 +43,7 @@ public class PotionMixer implements ModInitializer {
 
     private static class Mix {
         int potions;
+        boolean glow; // glowstone added
         int flesh; // each adds 10s to the crash, max 4
         final Map<Holder<MobEffect>, MobEffectInstance> effects = new LinkedHashMap<>();
     }
@@ -112,22 +114,47 @@ public class PotionMixer implements ModInitializer {
                 .anyMatch(e -> e.getEffect().value().isBeneficial());
     }
 
-    private static ItemStack bottle(Mix mix) {
-        if (!isBoosted(mix)) {
-            return makePotion("Mixed Potion", new ArrayList<>(mix.effects.values()));
+    // e.g. "Boosted Potion of Speed II + Strength"
+    private static Component describe(String start, List<MobEffectInstance> effects) {
+        MutableComponent name = Component.literal(start + " of ");
+        for (int i = 0; i < effects.size(); i++) {
+            MobEffectInstance e = effects.get(i);
+            if (i > 0) name.append(" + ");
+            Component effect = Component.translatable(
+                    e.getEffect().value().getDescriptionId());
+            if (e.getAmplifier() > 0) {
+                effect = Component.translatable("potion.withAmplifier", effect,
+                        Component.translatable("potion.potency." + e.getAmplifier()));
+            }
+            name.append(effect);
         }
+        return name.withStyle(style -> style.withItalic(false));
+    }
+
+    private static ItemStack bottle(Mix mix) {
+        boolean boosted = isBoosted(mix);
         List<MobEffectInstance> out = new ArrayList<>();
         for (MobEffectInstance e : mix.effects.values()) {
-            if (e.getEffect().equals(MobEffects.NAUSEA)) continue; // saved for later
-            int extra = e.getEffect().value().isBeneficial() ? 1 : 0;
-            out.add(new MobEffectInstance(
-                    e.getEffect(), e.getDuration(), e.getAmplifier() + extra));
+            // In a boosted potion the nausea is saved for the crash
+            if (boosted && e.getEffect().equals(MobEffects.NAUSEA)) continue;
+            int level = e.getAmplifier();
+            if (mix.glow && level == 0) level = 1; // glowstone: up to II
+            if (boosted && e.getEffect().value().isBeneficial()) level++;
+            out.add(new MobEffectInstance(e.getEffect(), e.getDuration(), level));
         }
-        ItemStack stack = makePotion("Boosted Potion", out);
+        String start = boosted ? "Boosted Potion" : "Potion";
+        ItemStack stack = makePotion(start, out);
+        stack.set(DataComponents.CUSTOM_NAME, describe(start, out));
         CompoundTag tag = new CompoundTag();
-        tag.putInt("pm_crash", 20 + 10 * mix.flesh);
-        stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        if (boosted) tag.putInt("pm_crash", 20 + 10 * mix.flesh);
+        if (mix.glow) tag.putBoolean("pm_glow", true);
+        if (!tag.isEmpty()) stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
         return stack;
+    }
+
+    private static boolean isStrengthened(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        return data != null && data.copyTag().getBooleanOr("pm_glow", false);
     }
 
     @Override
@@ -186,14 +213,26 @@ public class PotionMixer implements ModInitializer {
             return InteractionResult.SUCCESS_SERVER;
         }
 
+        if (held.is(Items.GLOWSTONE_DUST) && mix != null) {
+            if (mix.glow) {
+                player.displayClientMessage(
+                        Component.literal("Already strengthened"), true);
+                return InteractionResult.FAIL;
+            }
+            mix.glow = true;
+            held.consume(1, player);
+            world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 1.5f);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+
         if (!held.is(Items.POTION)) return InteractionResult.PASS;
         // Don't pour into a cauldron that holds ordinary water
         if (!empty && mix == null) return InteractionResult.PASS;
 
         PotionContents contents = held.get(DataComponents.POTION_CONTENTS);
         if (contents == null) return InteractionResult.PASS;
-        // Re-mixing would double the boost and wipe the crash
-        if (crashSeconds(held) > 0) return InteractionResult.FAIL;
+        // Re-mixing would stack strength and wipe the crash
+        if (crashSeconds(held) > 0 || isStrengthened(held)) return InteractionResult.FAIL;
         List<MobEffectInstance> added = new ArrayList<>();
         contents.getAllEffects().forEach(added::add);
         if (added.isEmpty()) return InteractionResult.PASS; // water, awkward, etc.
