@@ -3,7 +3,7 @@
 	"package": "com.toppedarrow.potionmixer.mixin",
 	"compatibilityLevel": "JAVA_21",
 	"mixins": [
-		"ExampleMixin", "BrewingMixin", "DrinkMixin", "DrinkMixin"
+		"ExampleMixin", "BrewingMixin", "DrinkMixin", "TippedArrowMixin", "DrinkMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

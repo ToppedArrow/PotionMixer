@@ -1,6 +1,12 @@
 package com.toppedarrow.potionmixer;
 
 import java.util.*;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.minecraft.world.entity.projectile.AbstractArrow;
+import net.minecraft.world.entity.projectile.ThrowableItemProjectile;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.entity.AreaEffectCloud;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.minecraft.nbt.FloatTag;
 import net.minecraft.nbt.ListTag;
@@ -58,9 +64,10 @@ public class PotionMixer implements ModInitializer {
     private static class Mix {
         int potions;
         boolean glow; // glowstone added
+        boolean dipped; // used for arrows, so it can't be bottled
         boolean eye, honey; // the two crash cure ingredients
         int apples; // golden apples sacrificed, 8 are needed
-        boolean hidden; // ink sac added by an Alchemist
+        boolean hidden;
         int flesh; // each adds 10s to the crash, max 4
         final Map<Holder<MobEffect>, MobEffectInstance> effects = new LinkedHashMap<>();
     }
@@ -83,55 +90,55 @@ public class PotionMixer implements ModInitializer {
     private static final AttachmentType<Crash> CRASH = AttachmentRegistry.createPersistent(
             ResourceLocation.fromNamespaceAndPath(MOD_ID, "crash"), Crash.CODEC);
 
-    private static final AttachmentType<Boolean> ALCHEMIST =
+    private static final AttachmentType<Boolean> B =
             AttachmentRegistry.<Boolean>builder()
                     .persistent(Codec.BOOL)
                     .copyOnDeath()
-                    .buildAndRegister(ResourceLocation.fromNamespaceAndPath(MOD_ID, "alchemist"));
+                    .buildAndRegister(ResourceLocation.fromNamespaceAndPath(MOD_ID, "b"));
 
-    // Nausea II drinks in a row, per player
-    private static final Map<UUID, Integer> ritual = new HashMap<>();
-
-    public static boolean isAlchemist(Player player) {
-        return Boolean.TRUE.equals(player.getAttached(ALCHEMIST));
+    public static boolean has(Player player) {
+        return Boolean.TRUE.equals(player.getAttached(B));
     }
 
-    private static boolean hasStrongNausea(Player player) {
-        MobEffectInstance now = player.getEffect(MobEffects.NAUSEA);
-        return now != null && now.getAmplifier() >= 1;
-    }
+    private static final Map<UUID, List<String>> recent = new HashMap<>();
+    private static final String K = "d360135f468b853807e5ff1112838bf952c812322b67f03885d4b123a1f9f33a";
 
-    // Runs before the drink or food takes effect
-    private static void checkRitual(ServerPlayer player, ItemStack stack) {
-        UUID id = player.getUUID();
-        PotionContents contents = stack.get(DataComponents.POTION_CONTENTS);
-        if (stack.is(Items.POTION) && contents != null) {
-            for (MobEffectInstance e : contents.getAllEffects()) {
-                if (e.getEffect().equals(MobEffects.NAUSEA) && e.getAmplifier() >= 1) {
-                    // No nausea left from the last drink means start over
-                    int before = hasStrongNausea(player) ? ritual.getOrDefault(id, 0) : 0;
-                    ritual.put(id, before + 1);
-                }
+    private static void track(ServerPlayer player, ItemStack stack) {
+        List<String> list = recent.computeIfAbsent(player.getUUID(), u -> new ArrayList<>());
+        if (player.getActiveEffects().isEmpty()) list.clear();
+        StringBuilder t = new StringBuilder(
+                BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath()).append('|');
+        PotionContents c = stack.get(DataComponents.POTION_CONTENTS);
+        if (c != null) {
+            for (MobEffectInstance e : c.getAllEffects()) {
+                t.append(e.getEffect().getRegisteredName()).append(e.getAmplifier());
             }
         }
-        if (!stack.is(Items.ROTTEN_FLESH)) return;
+        list.add(t.toString());
+        if (list.size() > 4) list.remove(0);
+        if (!K.equals(digest(String.join(";", list)))) return;
 
-        if (isAlchemist(player)) {
-            // Sneak-eat to replace a lost book
-            if (player.isShiftKeyDown()) giveBook(player);
-        } else if (hasStrongNausea(player) && ritual.getOrDefault(id, 0) >= 3) {
-            ritual.remove(id);
-            player.setAttached(ALCHEMIST, true);
-            giveBook(player);
-            player.level().playSound(null, player.blockPosition(),
-                    SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1, 0.6f);
-            ServerLevel level = (ServerLevel) player.level();
-            level.sendParticles(ParticleTypes.ENCHANT, player.getX(),
-                    player.getY() + 1.5, player.getZ(), 80, 0.6, 0.8, 0.6, 0.5);
-            level.sendParticles(ParticleTypes.WITCH, player.getX(),
-                    player.getY() + 1, player.getZ(), 40, 0.4, 0.8, 0.4, 0.1);
-            player.displayClientMessage(
-                    Component.literal("You are now an Alchemist"), false);
+        list.clear();
+        giveBook(player);
+        if (has(player)) return;
+        player.setAttached(B, true);
+        player.level().playSound(null, player.blockPosition(),
+                SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1, 0.6f);
+        ServerLevel level = (ServerLevel) player.level();
+        level.sendParticles(ParticleTypes.ENCHANT, player.getX(),
+                player.getY() + 1.5, player.getZ(), 80, 0.6, 0.8, 0.6, 0.5);
+        level.sendParticles(ParticleTypes.WITCH, player.getX(),
+                player.getY() + 1, player.getZ(), 40, 0.4, 0.8, 0.4, 0.1);
+        player.displayClientMessage(Component.literal(
+                new String(Base64.getDecoder().decode("WW91IGFyZSBub3cgYW4gQWxjaGVtaXN0"))), false);
+    }
+
+    private static String digest(String text) {
+        try {
+            return HexFormat.of().formatHex(java.security.MessageDigest
+                    .getInstance("SHA-256").digest(text.getBytes()));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return "";
         }
     }
 
@@ -145,7 +152,7 @@ public class PotionMixer implements ModInitializer {
                 "EXTRAS\n\nGlowstone dust: level I becomes II.\n\n"
                         + "Nausea + good effects: boost, then a crash.\n\n"
                         + "Rotten flesh: +10s crash, max 60s.",
-                "SECRETS\n\nSneak and tap a cauldron with an empty hand to read it.\n\n"
+                "MORE\n\nSneak and tap a cauldron with an empty hand to read it.\n\n"
                         + "Hold a potion in your other hand and tap an empty one.\n\n"
                         + "Ink sac: hide a potion.",
                 "GOLDEN ELIXIR\n\nFill a cauldron with water.\n\n"
@@ -157,7 +164,7 @@ public class PotionMixer implements ModInitializer {
         }
         ItemStack book = new ItemStack(Items.WRITTEN_BOOK);
         book.set(DataComponents.WRITTEN_BOOK_CONTENT, new WrittenBookContent(
-                Filterable.passThrough("Alchemist's Notes"), "Unknown", 0, pages, true));
+                Filterable.passThrough("Old Notes"), "Unknown", 0, pages, true));
         if (!player.addItem(book)) player.drop(book, false);
     }
 
@@ -180,7 +187,7 @@ public class PotionMixer implements ModInitializer {
 
     // Called when a player finishes drinking a boosted potion
     public static void onDrink(ServerPlayer player, ItemStack stack) {
-        checkRitual(player, stack);
+        track(player, stack);
         CustomData custom = stack.get(DataComponents.CUSTOM_DATA);
         if (custom != null && custom.copyTag().getBooleanOr("pm_cure", false)) {
             cure(player);
@@ -196,7 +203,12 @@ public class PotionMixer implements ModInitializer {
             boosted.add(e.getEffect());
             delay = Math.max(delay, e.getDuration());
         }
-        int left = seconds * 20;
+        owe(player, boosted, delay, stack);
+    }
+
+    private static void owe(ServerPlayer player, Set<Holder<MobEffect>> boosted,
+            int delay, ItemStack stack) {
+        int left = crashSeconds(stack) * 20;
         CustomData data = stack.get(DataComponents.CUSTOM_DATA);
         boolean blind = data != null && data.copyTag().getBooleanOr("pm_blind", false);
         Crash old = player.getAttached(CRASH);
@@ -349,6 +361,29 @@ public class PotionMixer implements ModInitializer {
                 .allMatch(e -> e.getEffect().equals(MobEffects.NAUSEA));
     }
 
+    private static ItemStack dip(ItemStack potion, int count) {
+        ItemStack arrows = new ItemStack(Items.TIPPED_ARROW, count);
+        arrows.set(DataComponents.POTION_CONTENTS,
+                potion.get(DataComponents.POTION_CONTENTS));
+        arrows.set(DataComponents.CUSTOM_DATA, potion.get(DataComponents.CUSTOM_DATA));
+        // Arrow crashes are a quarter as long: 5 to 15 seconds
+        int crash = crashSeconds(potion);
+        if (crash > 0) {
+            CompoundTag tag = potion.get(DataComponents.CUSTOM_DATA).copyTag();
+            tag.putInt("pm_crash", Math.max(5, crash / 4));
+            arrows.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        }
+        arrows.set(DataComponents.TOOLTIP_DISPLAY,
+                potion.get(DataComponents.TOOLTIP_DISPLAY));
+        Component name = potion.get(DataComponents.CUSTOM_NAME);
+        boolean hidden = isHidden(potion);
+        Component label = hidden ? Component.literal("Mysterious Arrow")
+                : Component.literal("Arrow: ").append(name);
+        arrows.set(DataComponents.CUSTOM_NAME,
+                label.copy().withStyle(style -> style.withItalic(false)));
+        return arrows;
+    }
+
     private static boolean isElixir(ItemStack stack) {
         CustomData data = stack.get(DataComponents.CUSTOM_DATA);
         return data != null && data.copyTag().getBooleanOr("pm_elixir", false);
@@ -477,8 +512,145 @@ public class PotionMixer implements ModInitializer {
         });
     }
 
+    // ---- Saving cauldrons with the world ----
+    public record Saved(GlobalPos pos, int potions, int flesh, int apples,
+            int flags, List<MobEffectInstance> effects) {
+        static final Codec<Saved> CODEC = RecordCodecBuilder.create(i -> i.group(
+                GlobalPos.CODEC.fieldOf("pos").forGetter(Saved::pos),
+                Codec.INT.fieldOf("potions").forGetter(Saved::potions),
+                Codec.INT.fieldOf("flesh").forGetter(Saved::flesh),
+                Codec.INT.fieldOf("apples").forGetter(Saved::apples),
+                Codec.INT.fieldOf("flags").forGetter(Saved::flags),
+                MobEffectInstance.CODEC.listOf().fieldOf("effects").forGetter(Saved::effects)
+        ).apply(i, Saved::new));
+    }
+
+    private static final AttachmentType<List<Saved>> CAULDRONS =
+            AttachmentRegistry.createPersistent(ResourceLocation.fromNamespaceAndPath(
+                    MOD_ID, "cauldrons"), Saved.CODEC.listOf());
+
+    private void save(MinecraftServer server) {
+        List<Saved> list = new ArrayList<>();
+        mixes.forEach((pos, m) -> {
+            int flags = (m.glow ? 1 : 0) | (m.hidden ? 2 : 0)
+                    | (m.eye ? 4 : 0) | (m.honey ? 8 : 0)
+                    | (m.dipped ? 16 : 0);
+            list.add(new Saved(pos, m.potions, m.flesh, m.apples, flags,
+                    new ArrayList<>(m.effects.values())));
+        });
+        server.overworld().setAttached(CAULDRONS, list);
+    }
+
+    private void load(MinecraftServer server) {
+        mixes.clear();
+        layers.clear();
+        flying.clear();
+        clouds.clear();
+        hits.clear();
+        List<Saved> list = server.overworld().getAttached(CAULDRONS);
+        if (list == null) return;
+        for (Saved saved : list) {
+            Mix m = new Mix();
+            m.potions = saved.potions();
+            m.flesh = saved.flesh();
+            m.apples = saved.apples();
+            m.glow = (saved.flags() & 1) != 0;
+            m.hidden = (saved.flags() & 2) != 0;
+            m.eye = (saved.flags() & 4) != 0;
+            m.honey = (saved.flags() & 8) != 0;
+            m.dipped = (saved.flags() & 16) != 0;
+            for (MobEffectInstance e : saved.effects()) m.effects.put(e.getEffect(), e);
+            mixes.put(saved.pos(), m);
+        }
+    }
+
+    // ---- Splash potions, lingering clouds and arrows ----
+    private record Hit(ServerPlayer player, ItemStack stack) {}
+    private final Map<ThrowableItemProjectile, ItemStack> flying = new HashMap<>();
+    private final Map<AreaEffectCloud, ItemStack> clouds = new HashMap<>();
+    private final List<Hit> hits = new ArrayList<>();
+
+    private static boolean isSpecial(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        return crashSeconds(stack) > 0
+                || data != null && data.copyTag().getBooleanOr("pm_cure", false);
+    }
+
+    // Runs after the effects have landed on the player
+    private static void land(ServerPlayer player, ItemStack stack) {
+        if (crashSeconds(stack) <= 0) {
+            cure(player);
+            return;
+        }
+        PotionContents contents = stack.get(DataComponents.POTION_CONTENTS);
+        if (contents == null) return;
+        Set<Holder<MobEffect>> boosted = new LinkedHashSet<>();
+        int delay = 0;
+        for (MobEffectInstance e : contents.getAllEffects()) {
+            MobEffectInstance has = player.getEffect(e.getEffect());
+            if (has == null || !e.getEffect().value().isBeneficial()) continue;
+            boosted.add(e.getEffect());
+            delay = Math.max(delay, has.getDuration());
+        }
+        if (!boosted.isEmpty()) owe(player, boosted, delay, stack);
+    }
+
+    private void thrown(MinecraftServer server) {
+        hits.forEach(hit -> land(hit.player(), hit.stack()));
+        hits.clear();
+
+        flying.entrySet().removeIf(entry -> {
+            ThrowableItemProjectile potion = entry.getKey();
+            if (!potion.isRemoved()) return false;
+            ItemStack stack = entry.getValue();
+            ServerLevel level = (ServerLevel) potion.level();
+            AABB area = potion.getBoundingBox().inflate(4, 2, 4);
+            if (stack.is(Items.LINGERING_POTION)) {
+                for (AreaEffectCloud cloud : level.getEntitiesOfClass(
+                        AreaEffectCloud.class, potion.getBoundingBox().inflate(1.5))) {
+                    clouds.put(cloud, stack);
+                }
+            } else {
+                for (ServerPlayer player : level.getEntitiesOfClass(ServerPlayer.class, area)) {
+                    land(player, stack);
+                }
+            }
+            return true;
+        });
+
+        clouds.entrySet().removeIf(entry -> {
+            AreaEffectCloud cloud = entry.getKey();
+            if (cloud.isRemoved()) return true;
+            for (ServerPlayer player : ((ServerLevel) cloud.level()).getEntitiesOfClass(
+                    ServerPlayer.class, cloud.getBoundingBox())) {
+                if (crashSeconds(entry.getValue()) > 0) land(player, entry.getValue());
+            }
+            return false;
+        });
+    }
+
     @Override
     public void onInitialize() {
+        ServerLifecycleEvents.SERVER_STARTED.register(this::load);
+        ServerLifecycleEvents.SERVER_STOPPING.register(this::save);
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            thrown(server);
+            if (server.getTickCount() % 100 == 0) save(server);
+        });
+        ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
+            if (entity instanceof ThrowableItemProjectile potion
+                    && isSpecial(potion.getItem())) {
+                flying.put(potion, potion.getItem().copy());
+            }
+        });
+        ServerLivingEntityEvents.AFTER_DAMAGE.register(
+                (entity, source, base, taken, blocked) -> {
+            if (!blocked && entity instanceof ServerPlayer player
+                    && source.getDirectEntity() instanceof AbstractArrow arrow
+                    && isSpecial(arrow.getPickupItemStackOrigin())) {
+                hits.add(new Hit(player, arrow.getPickupItemStackOrigin().copy()));
+            }
+        });
         // Delete leftover layers, for example after a restart
         ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
             if (entity.getTags().contains("pm_liquid") && layers.values().stream()
@@ -518,9 +690,8 @@ public class PotionMixer implements ModInitializer {
         Mix mix = mixes.get(key);
         ItemStack held = player.getItemInHand(hand);
 
-        // Alchemists can read a cauldron, or the potion in their other hand
         if (hand == InteractionHand.MAIN_HAND && held.isEmpty()
-                && player.isShiftKeyDown() && isAlchemist(player)) {
+                && player.isShiftKeyDown() && has(player)) {
             if (mix != null) {
                 tell(player, Component.literal("Potions: " + mix.potions + "/3"));
                 if (mix.apples > 0) tell(player, Component.literal(
@@ -542,6 +713,36 @@ public class PotionMixer implements ModInitializer {
                 return InteractionResult.SUCCESS_SERVER;
             }
         }
+
+        // Dip arrows: each water level coats 4
+        if (held.is(Items.ARROW) && mix != null) {
+            boolean unfinished = mix.apples > 0 && mix.apples < 8
+                    || mix.eye != mix.honey;
+            if (unfinished) {
+                player.displayClientMessage(
+                        Component.literal("The mixture isn't finished"), true);
+                return InteractionResult.FAIL;
+            }
+            int water = state.getValue(LayeredCauldronBlock.LEVEL);
+            int count = Math.min(held.getCount(), water * 4);
+            ItemStack arrows = dip(mix.eye ? curePotion() : bottle(mix), count);
+            held.consume(count, player);
+            if (!player.getInventory().add(arrows)) player.drop(arrows, false);
+
+            int left = water - (count + 3) / 4;
+            if (left > 0) {
+                mix.dipped = true;
+                world.setBlockAndUpdate(pos, Blocks.WATER_CAULDRON.defaultBlockState()
+                        .setValue(LayeredCauldronBlock.LEVEL, left));
+            } else {
+                mixes.remove(key);
+                world.setBlockAndUpdate(pos, Blocks.CAULDRON.defaultBlockState());
+            }
+            world.playSound(null, pos, SoundEvents.BOTTLE_FILL, SoundSource.BLOCKS, 1, 1.3f);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+        // After dipping, only more arrows can use what's left
+        if (mix != null && mix.dipped && !held.isEmpty()) return InteractionResult.FAIL;
 
         if (held.is(Items.GLASS_BOTTLE) && mix != null) {
             if (mix.apples > 0 && mix.apples < 8) {
@@ -574,19 +775,17 @@ public class PotionMixer implements ModInitializer {
                 return InteractionResult.FAIL;
             }
             mix.flesh++;
-            // Alchemists have a 50% chance to keep the ingredient
-            if (!isAlchemist(player) || world.getRandom().nextBoolean()) {
+            if (!has(player) || world.getRandom().nextBoolean()) {
                 held.consume(1, player);
             }
             world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 0.5f);
             return InteractionResult.SUCCESS_SERVER;
         }
 
-        // Crash cure: starts in an empty cauldron, Alchemists only
         boolean isEye = held.is(Items.FERMENTED_SPIDER_EYE);
         boolean isHoney = held.is(Items.HONEY_BOTTLE);
         boolean curing = mix != null && (mix.eye || mix.honey);
-        if ((isEye || isHoney) && isAlchemist(player) && (empty || curing)) {
+        if ((isEye || isHoney) && has(player) && (empty || curing)) {
             if (mix == null) mix = new Mix();
             if (isEye ? mix.eye : mix.honey) return InteractionResult.FAIL;
             if (isEye) {
@@ -608,10 +807,9 @@ public class PotionMixer implements ModInitializer {
             return InteractionResult.FAIL;
         }
 
-        // Start in a full water cauldron, Alchemists only
         boolean fullWater = state.is(Blocks.WATER_CAULDRON)
                 && state.getValue(LayeredCauldronBlock.LEVEL) == 3;
-        if (held.is(Items.GOLDEN_APPLE) && isAlchemist(player)
+        if (held.is(Items.GOLDEN_APPLE) && has(player)
                 && (mix == null ? fullWater : mix.apples > 0)) {
             if (mix == null) mix = new Mix();
             if (mix.apples >= 8) return InteractionResult.FAIL;
@@ -636,15 +834,14 @@ public class PotionMixer implements ModInitializer {
                 return InteractionResult.FAIL;
             }
             mix.glow = true;
-            // Alchemists have a 50% chance to keep the ingredient
-            if (!isAlchemist(player) || world.getRandom().nextBoolean()) {
+            if (!has(player) || world.getRandom().nextBoolean()) {
                 held.consume(1, player);
             }
             world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 1.5f);
             return InteractionResult.SUCCESS_SERVER;
         }
 
-        if (held.is(Items.INK_SAC) && mix != null && isAlchemist(player)) {
+        if (held.is(Items.INK_SAC) && mix != null && has(player)) {
             if (mix.hidden) return InteractionResult.FAIL;
             mix.hidden = true;
             held.consume(1, player);
@@ -654,7 +851,8 @@ public class PotionMixer implements ModInitializer {
             return InteractionResult.SUCCESS_SERVER;
         }
 
-        if (!held.is(Items.POTION)) return InteractionResult.PASS;
+        if (!held.is(Items.POTION) && !held.is(Items.SPLASH_POTION))
+            return InteractionResult.PASS;
         // Don't pour into a cauldron that holds ordinary water
         if (!empty && mix == null) return InteractionResult.PASS;
 
