@@ -1,6 +1,12 @@
 package com.toppedarrow.potionmixer;
 
 import java.util.*;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
+import net.minecraft.nbt.FloatTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.world.entity.Display;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
@@ -403,8 +409,84 @@ public class PotionMixer implements ModInitializer {
         });
     }
 
+    // Coloured liquid: a flat text display just above the water
+    private record Layer(UUID id, int look) {}
+    private final Map<GlobalPos, Layer> layers = new HashMap<>();
+    private final List<Entity> stale = new ArrayList<>();
+
+    private static ListTag floats(float... values) {
+        ListTag list = new ListTag();
+        for (float v : values) list.add(FloatTag.valueOf(v));
+        return list;
+    }
+
+    private UUID spawnLayer(ServerLevel level, GlobalPos key, int colour,
+            int water, int look) {
+        CompoundTag shape = new CompoundTag();
+        // lie flat, sized to the inside of the cauldron
+        shape.put("left_rotation", floats(-0.70710677f, 0, 0, 0.70710677f));
+        shape.put("right_rotation", floats(0, 0, 0, 1));
+        shape.put("scale", floats(6, 3, 1));
+        shape.put("translation", floats(-0.075f, 0, 0.375f));
+        CompoundTag tag = new CompoundTag();
+        tag.put("transformation", shape);
+        tag.putString("text", " ");
+        tag.putInt("background", 0xE0000000 | colour);
+
+        Display.TextDisplay display = new Display.TextDisplay(EntityType.TEXT_DISPLAY, level);
+        display.load(tag);
+        BlockPos pos = key.pos();
+        display.setPos(pos.getX() + 0.5,
+                pos.getY() + (6 + 3 * water) / 16.0 + 0.005, pos.getZ() + 0.5);
+        display.addTag("pm_liquid");
+        // Remember it first, so the load check knows it is ours
+        layers.put(key, new Layer(display.getUUID(), look));
+        level.addFreshEntity(display);
+        return display.getUUID();
+    }
+
+    private void syncLayers(MinecraftServer server) {
+        stale.forEach(Entity::discard);
+        stale.clear();
+
+        // Remove layers whose mix is gone
+        layers.entrySet().removeIf(entry -> {
+            ServerLevel level = server.getLevel(entry.getKey().dimension());
+            if (level == null) return true;
+            BlockPos pos = entry.getKey().pos();
+            if (mixes.containsKey(entry.getKey()) && (!level.isLoaded(pos)
+                    || level.getBlockState(pos).is(Blocks.WATER_CAULDRON))) return false;
+            Entity old = level.getEntity(entry.getValue().id());
+            if (old != null) old.discard();
+            return true;
+        });
+
+        mixes.forEach((key, mix) -> {
+            ServerLevel level = server.getLevel(key.dimension());
+            if (level == null || !level.isLoaded(key.pos())) return;
+            BlockState state = level.getBlockState(key.pos());
+            if (!state.is(Blocks.WATER_CAULDRON)) return;
+            int water = state.getValue(LayeredCauldronBlock.LEVEL);
+            int colour = colour(mix);
+            int look = colour * 4 + water;
+            Layer layer = layers.get(key);
+            Entity old = layer == null ? null : level.getEntity(layer.id());
+            if (old != null && layer.look() == look) return;
+            if (old != null) old.discard();
+            spawnLayer(level, key, colour, water, look);
+        });
+    }
+
     @Override
     public void onInitialize() {
+        // Delete leftover layers, for example after a restart
+        ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
+            if (entity.getTags().contains("pm_liquid") && layers.values().stream()
+                    .noneMatch(layer -> layer.id().equals(entity.getUUID()))) {
+                stale.add(entity);
+            }
+        });
+        ServerTickEvents.END_SERVER_TICK.register(this::syncLayers);
         ServerTickEvents.END_SERVER_TICK.register(this::cauldronParticles);
         ServerTickEvents.END_SERVER_TICK.register(server ->
                 server.getPlayerList().getPlayers().forEach(this::tick));
