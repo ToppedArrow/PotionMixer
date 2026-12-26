@@ -1,7 +1,17 @@
 package com.toppedarrow.potionmixer;
 
 import java.util.*;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.component.CustomData;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -32,14 +42,98 @@ public class PotionMixer implements ModInitializer {
 
     private static class Mix {
         int potions;
+        int flesh; // each adds 10s to the crash, max 4
         final Map<Holder<MobEffect>, MobEffectInstance> effects = new LinkedHashMap<>();
     }
 
     // Forgotten when the game or server restarts
     private final Map<GlobalPos, Mix> mixes = new HashMap<>();
 
+    // A crash a player still owes. Saved with the player, cleared by death.
+    public record Crash(List<Holder<MobEffect>> boosted, int delay, int left) {
+        static final Codec<Crash> CODEC = RecordCodecBuilder.create(i -> i.group(
+                BuiltInRegistries.MOB_EFFECT.holderByNameCodec().listOf()
+                        .fieldOf("boosted").forGetter(Crash::boosted),
+                Codec.INT.fieldOf("delay").forGetter(Crash::delay),
+                Codec.INT.fieldOf("left").forGetter(Crash::left)
+        ).apply(i, Crash::new));
+    }
+
+    private static final AttachmentType<Crash> CRASH = AttachmentRegistry.createPersistent(
+            ResourceLocation.fromNamespaceAndPath(MOD_ID, "crash"), Crash.CODEC);
+
+    public static int crashSeconds(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        return data == null ? 0 : data.copyTag().getIntOr("pm_crash", 0);
+    }
+
+    // Called when a player finishes drinking a boosted potion
+    public static void onDrink(ServerPlayer player, ItemStack stack) {
+        int seconds = crashSeconds(stack);
+        PotionContents contents = stack.get(DataComponents.POTION_CONTENTS);
+        if (seconds <= 0 || contents == null) return;
+        Set<Holder<MobEffect>> boosted = new LinkedHashSet<>();
+        int delay = 0;
+        for (MobEffectInstance e : contents.getAllEffects()) {
+            if (!e.getEffect().value().isBeneficial()) continue;
+            boosted.add(e.getEffect());
+            delay = Math.max(delay, e.getDuration());
+        }
+        int left = seconds * 20;
+        Crash old = player.getAttached(CRASH);
+        if (old != null) {
+            boosted.addAll(old.boosted());
+            delay = Math.max(delay, old.delay());
+            left = Math.max(left, old.left());
+        }
+        player.setAttached(CRASH, new Crash(List.copyOf(boosted), delay, left));
+    }
+
+    private void tick(ServerPlayer player) {
+        Crash c = player.getAttached(CRASH);
+        if (c == null || !player.isAlive()) return;
+        if (c.delay() > 0) {
+            // Good effects gone early (milk) means the crash starts now
+            boolean active = c.boosted().stream().anyMatch(player::hasEffect);
+            player.setAttached(CRASH,
+                    new Crash(c.boosted(), active ? c.delay() - 1 : 0, c.left()));
+            return;
+        }
+        MobEffectInstance now = player.getEffect(MobEffects.NAUSEA);
+        if (now == null || now.getDuration() < c.left() - 5) {
+            player.addEffect(new MobEffectInstance(MobEffects.NAUSEA, c.left(), 0));
+        }
+        if (c.left() <= 1) player.removeAttached(CRASH);
+        else player.setAttached(CRASH, new Crash(c.boosted(), 0, c.left() - 1));
+    }
+
+    private static boolean isBoosted(Mix mix) {
+        return mix.effects.containsKey(MobEffects.NAUSEA) && mix.effects.values().stream()
+                .anyMatch(e -> e.getEffect().value().isBeneficial());
+    }
+
+    private static ItemStack bottle(Mix mix) {
+        if (!isBoosted(mix)) {
+            return makePotion("Mixed Potion", new ArrayList<>(mix.effects.values()));
+        }
+        List<MobEffectInstance> out = new ArrayList<>();
+        for (MobEffectInstance e : mix.effects.values()) {
+            if (e.getEffect().equals(MobEffects.NAUSEA)) continue; // saved for later
+            int extra = e.getEffect().value().isBeneficial() ? 1 : 0;
+            out.add(new MobEffectInstance(
+                    e.getEffect(), e.getDuration(), e.getAmplifier() + extra));
+        }
+        ItemStack stack = makePotion("Boosted Potion", out);
+        CompoundTag tag = new CompoundTag();
+        tag.putInt("pm_crash", 20 + 10 * mix.flesh);
+        stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        return stack;
+    }
+
     @Override
     public void onInitialize() {
+        ServerTickEvents.END_SERVER_TICK.register(server ->
+                server.getPlayerList().getPlayers().forEach(this::tick));
         UseBlockCallback.EVENT.register(this::useBlock);
     }
 
@@ -69,8 +163,7 @@ public class PotionMixer implements ModInitializer {
         ItemStack held = player.getItemInHand(hand);
 
         if (held.is(Items.GLASS_BOTTLE) && mix != null) {
-            ItemStack result = makePotion("Mixed Potion",
-                    new ArrayList<>(mix.effects.values()));
+            ItemStack result = bottle(mix);
             player.setItemInHand(hand, ItemUtils.createFilledResult(held, player, result));
             mixes.remove(key);
             world.setBlockAndUpdate(pos, Blocks.CAULDRON.defaultBlockState());
@@ -81,12 +174,26 @@ public class PotionMixer implements ModInitializer {
         // Stop buckets from scooping up a mix as plain water
         if (held.is(Items.BUCKET) && mix != null) return InteractionResult.FAIL;
 
+        if (held.is(Items.ROTTEN_FLESH) && mix != null && isBoosted(mix)) {
+            if (mix.flesh >= 4) {
+                player.displayClientMessage(
+                        Component.literal("It can't get any worse"), true);
+                return InteractionResult.FAIL;
+            }
+            mix.flesh++;
+            held.consume(1, player);
+            world.playSound(null, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1, 0.5f);
+            return InteractionResult.SUCCESS_SERVER;
+        }
+
         if (!held.is(Items.POTION)) return InteractionResult.PASS;
         // Don't pour into a cauldron that holds ordinary water
         if (!empty && mix == null) return InteractionResult.PASS;
 
         PotionContents contents = held.get(DataComponents.POTION_CONTENTS);
         if (contents == null) return InteractionResult.PASS;
+        // Re-mixing would double the boost and wipe the crash
+        if (crashSeconds(held) > 0) return InteractionResult.FAIL;
         List<MobEffectInstance> added = new ArrayList<>();
         contents.getAllEffects().forEach(added::add);
         if (added.isEmpty()) return InteractionResult.PASS; // water, awkward, etc.
