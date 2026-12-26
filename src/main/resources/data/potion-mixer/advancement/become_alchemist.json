@@ -1,0 +1,25 @@
+{
+  "parent": "potion-mixer:boost_potion",
+  "display": {
+    "icon": {
+      "id": "minecraft:written_book"
+    },
+    "title": {
+      "translate": "advancement.potion-mixer.become_alchemist.title",
+      "fallback": "True Alchemist"
+    },
+    "description": {
+      "translate": "advancement.potion-mixer.become_alchemist.description",
+      "fallback": "Uncover the secret rite of the Alchemists"
+    },
+    "frame": "challenge",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": true
+  },
+  "criteria": {
+    "unlocked": {
+      "trigger": "minecraft:impossible"
+    }
+  }
+}

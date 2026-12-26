@@ -1,0 +1,25 @@
+{
+  "parent": "potion-mixer:become_alchemist",
+  "display": {
+    "icon": {
+      "id": "minecraft:golden_apple"
+    },
+    "title": {
+      "translate": "advancement.potion-mixer.golden_elixir.title",
+      "fallback": "Liquid Gold"
+    },
+    "description": {
+      "translate": "advancement.potion-mixer.golden_elixir.description",
+      "fallback": "Brew and bottle a Golden Elixir"
+    },
+    "frame": "goal",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "elixir": {
+      "trigger": "minecraft:impossible"
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "parent": "potion-mixer:mix_potion",
+  "display": {
+    "icon": {
+      "id": "minecraft:poisonous_potato"
+    },
+    "title": {
+      "translate": "advancement.potion-mixer.boost_potion.title",
+      "fallback": "Overdose"
+    },
+    "description": {
+      "translate": "advancement.potion-mixer.boost_potion.description",
+      "fallback": "Combine Nausea with a beneficial potion to create a Boosted Potion"
+    },
+    "frame": "goal",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "boosted": {
+      "trigger": "minecraft:impossible"
+    }
+  }
+}

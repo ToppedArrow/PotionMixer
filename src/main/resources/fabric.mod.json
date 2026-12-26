@@ -3,36 +3,25 @@
 	"id": "potion-mixer",
 	"version": "${version}",
 	"name": "Potion Mixer",
-	"description": "This is an example description! Tell everyone what your mod is about!",
+	"description": "Mix potions in cauldrons, dip custom tipped arrows, brew Potions of Nausea to boost effects at the cost of a crash, and discover hidden alchemist brews.",
 	"authors": [
-		"Me!"
+		"ToppedArrow"
 	],
-	"contact": {
-		"homepage": "https://fabricmc.net/",
-		"sources": "https://github.com/FabricMC/fabric-example-mod"
-	},
 	"license": "CC0-1.0",
 	"icon": "assets/potion-mixer/icon.png",
 	"environment": "*",
 	"entrypoints": {
 		"main": [
 			"com.toppedarrow.potionmixer.PotionMixer"
-		],
-		"client": [
-			"com.toppedarrow.potionmixer.client.PotionMixerClient"
 		]
 	},
 	"mixins": [
-		"potion-mixer.mixins.json",
-		{
-			"config": "potion-mixer.client.mixins.json",
-			"environment": "client"
-		}
+		"potion-mixer.mixins.json"
 	],
 	"depends": {
 		"fabricloader": ">=0.20.1",
-		"minecraft": "~1.21.5",
-		"java": ">=21",
+		"minecraft": "~26.3",
+		"java": ">=25",
 		"fabric-api": "*"
 	}
 }

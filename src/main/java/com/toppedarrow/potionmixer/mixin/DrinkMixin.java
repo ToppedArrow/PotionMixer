@@ -13,9 +13,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(ItemStack.class)
 public class DrinkMixin {
     @Inject(method = "finishUsingItem", at = @At("HEAD"))
-    private void drink(Level level, LivingEntity entity,
+    private void onFinishUsing(Level level, LivingEntity entity,
             CallbackInfoReturnable<ItemStack> cir) {
-        if (entity instanceof ServerPlayer player)
+        if (!level.isClientSide() && entity instanceof ServerPlayer player) {
             PotionMixer.onDrink(player, (ItemStack) (Object) this);
+        }
     }
 }

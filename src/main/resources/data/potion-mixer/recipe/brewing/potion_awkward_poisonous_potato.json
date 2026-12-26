@@ -1,0 +1,35 @@
+{
+  "type": "minecraft:brewing",
+  "input": {
+    "item": "minecraft:potion",
+    "potion_contents": {
+      "potions": "minecraft:awkward"
+    }
+  },
+  "output": {
+    "id": "minecraft:potion",
+    "components": {
+      "minecraft:potion_contents": {
+        "custom_effects": [
+          {
+            "id": "minecraft:nausea",
+            "duration": 600,
+            "amplifier": 0
+          }
+        ]
+      },
+      "minecraft:custom_name": {
+        "translate": "item.potion-mixer.nausea_potion",
+        "fallback": "Potion of Nausea",
+        "italic": false
+      },
+      "minecraft:custom_data": {
+        "pm_mod": true,
+        "pm_nausea": true
+      }
+    }
+  },
+  "reagent": {
+    "item": "minecraft:poisonous_potato"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "parent": "potion-mixer:mix_potion",
+  "display": {
+    "icon": {
+      "id": "minecraft:tipped_arrow"
+    },
+    "title": {
+      "translate": "advancement.potion-mixer.dip_arrows.title",
+      "fallback": "Alchemical Quiver"
+    },
+    "description": {
+      "translate": "advancement.potion-mixer.dip_arrows.description",
+      "fallback": "Dip arrows into a mixed potion cauldron"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "dipped": {
+      "trigger": "minecraft:impossible"
+    }
+  }
+}

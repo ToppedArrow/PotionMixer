@@ -1,0 +1,25 @@
+{
+  "parent": "potion-mixer:become_alchemist",
+  "display": {
+    "icon": {
+      "id": "minecraft:honey_bottle"
+    },
+    "title": {
+      "translate": "advancement.potion-mixer.cure_crash.title",
+      "fallback": "Clean Comeback"
+    },
+    "description": {
+      "translate": "advancement.potion-mixer.cure_crash.description",
+      "fallback": "Clear an active potion crash using a Crash Cure"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "cured": {
+      "trigger": "minecraft:impossible"
+    }
+  }
+}

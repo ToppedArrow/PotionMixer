@@ -1,9 +1,17 @@
 {
 	"required": true,
 	"package": "com.toppedarrow.potionmixer.mixin",
-	"compatibilityLevel": "JAVA_21",
+	"compatibilityLevel": "JAVA_25",
 	"mixins": [
-		"ExampleMixin", "BrewingMixin", "DrinkMixin", "TippedArrowMixin", "DrinkMixin"
+		"AreaEffectCloudMixin",
+		"ArrowMixin",
+		"BrewingStandMixin",
+		"DrinkMixin",
+		"ImbueRecipeMixin",
+		"LayeredCauldronMixin",
+		"PistonBaseBlockMixin",
+		"ThrownLingeringPotionMixin",
+		"ThrownSplashPotionMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1
